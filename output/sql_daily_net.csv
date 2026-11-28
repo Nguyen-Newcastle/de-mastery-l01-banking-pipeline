@@ -1,0 +1,5 @@
+business_date,settled_amount_vnd,reversed_amount_vnd,net_amount_vnd,settled_txn_count,reversed_txn_count
+2026-11-01,820000,0,820000,3,0
+2026-11-02,745000,0,745000,4,0
+2026-11-03,285000,350000,-65000,3,2
+2026-11-04,265000,0,265000,3,0
