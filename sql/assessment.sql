@@ -8,8 +8,8 @@ WITH
 
 -- =========================================================
 -- BƯỚC 1: PARSE PAYMENT EVENTS
--- Chuyển đổi timestamp và amount_vnd từ VARCHAR sang kiểu dữ liệu phù hợp.
--- amount_vnd phải là số nguyên dương và nằm trong giới hạn BIGINT.
+-- Chuyển timestamp và amount_vnd từ VARCHAR sang kiểu dữ liệu phù hợp.
+-- Amount phải là số nguyên dương và nằm trong giới hạn BIGINT.
 -- =========================================================
 parsed_payment_events AS (
     SELECT
@@ -32,8 +32,8 @@ parsed_payment_events AS (
 
 -- =========================================================
 -- BƯỚC 2: PARSE DIM_ACCOUNTS
--- Chuyển opened_at sang DATE và lấy danh sách account_id hợp lệ.
--- DISTINCT giúp tránh nhân bản payment events khi JOIN.
+-- Chuẩn hóa opened_at và lấy danh sách account_id hợp lệ.
+-- DISTINCT tránh nhân bản payment events khi JOIN.
 -- =========================================================
 parsed_dim_accounts AS (
     SELECT DISTINCT
@@ -50,14 +50,66 @@ valid_account_ids AS (
 ),
 
 -- =========================================================
--- BƯỚC 3: DEDUPLICATE BY EVENT_ID
+-- BƯỚC 3: VALIDATE TIMESTAMPS
+-- Ưu tiên validation đầu tiên theo business contract.
+-- Loại event có event_ts hoặc ingested_at không hợp lệ.
+-- =========================================================
+valid_timestamp_events AS (
+    SELECT *
+    FROM parsed_payment_events
+    WHERE event_ts IS NOT NULL
+      AND ingested_at IS NOT NULL
+),
+
+-- =========================================================
+-- BƯỚC 4: VALIDATE AMOUNT
+-- Chỉ giữ amount_vnd là số nguyên dương hợp lệ.
+-- Bản ghi có amount không hợp lệ bị loại trước khi deduplicate
+-- theo event_id, tránh làm mất bản ghi hợp lệ trùng event_id.
+-- =========================================================
+valid_amount_events AS (
+    SELECT *
+    FROM valid_timestamp_events
+    WHERE amount_vnd IS NOT NULL
+),
+
+-- =========================================================
+-- BƯỚC 5: CHECK ACCOUNT EXISTENCE
+-- Chỉ giữ event có account_id tồn tại trong dim_accounts.
+-- =========================================================
+account_valid_events AS (
+    SELECT p.*
+    FROM valid_amount_events p
+
+    INNER JOIN valid_account_ids a
+        ON p.account_id = a.account_id
+),
+
+-- Loại các trường định danh bắt buộc bị thiếu.
+-- Bước này được thực hiện trước deduplication vì các trường này
+-- cần thiết để xác định event và business event.
+complete_valid_events AS (
+    SELECT *
+    FROM account_valid_events
+    WHERE event_id IS NOT NULL
+      AND event_id <> ''
+      AND transaction_id IS NOT NULL
+      AND transaction_id <> ''
+      AND event_type IS NOT NULL
+      AND event_type <> ''
+),
+
+-- =========================================================
+-- BƯỚC 6: DEDUPLICATE BY EVENT_ID
+-- Chỉ deduplicate sau khi đã hoàn tất validation:
+-- INVALID_TIMESTAMP -> INVALID_AMOUNT -> UNKNOWN_ACCOUNT.
+--
 -- Giữ bản ghi có ingested_at sớm nhất.
 -- Nếu trùng thời điểm, sử dụng các trường còn lại làm tie-breaker.
--- QUALIFY lọc trực tiếp bản ghi có ROW_NUMBER() = 1.
 -- =========================================================
 deduplicated_event_ids AS (
     SELECT *
-    FROM parsed_payment_events
+    FROM complete_valid_events
 
     QUALIFY ROW_NUMBER() OVER (
         PARTITION BY event_id
@@ -67,58 +119,19 @@ deduplicated_event_ids AS (
             transaction_id ASC,
             account_id ASC,
             event_type ASC,
-            amount_vnd ASC NULLS LAST
+            amount_vnd ASC
     ) = 1
 ),
 
 -- =========================================================
--- BƯỚC 4: VALIDATE BASIC PAYMENT DATA
--- Loại bỏ các bản ghi có timestamp không hợp lệ,
--- amount không phải số nguyên dương hoặc thiếu định danh.
--- =========================================================
-valid_payment_events AS (
-    SELECT *
-    FROM deduplicated_event_ids
-
-    WHERE event_id IS NOT NULL
-      AND event_id <> ''
-      AND transaction_id IS NOT NULL
-      AND transaction_id <> ''
-      AND account_id IS NOT NULL
-      AND account_id <> ''
-      AND event_type IS NOT NULL
-      AND event_type <> ''
-      AND event_ts IS NOT NULL
-      AND ingested_at IS NOT NULL
-      AND amount_vnd IS NOT NULL
-),
-
--- =========================================================
--- BƯỚC 5: CHECK ACCOUNT EXISTENCE
--- Chỉ giữ payment events có account_id tồn tại trong dim_accounts.
--- =========================================================
-account_valid_events AS (
-    SELECT p.*
-    FROM valid_payment_events p
-
-    INNER JOIN valid_account_ids a
-        ON p.account_id = a.account_id
-),
-
--- =========================================================
--- BƯỚC 6: DEDUPLICATE BUSINESS EVENTS
+-- BƯỚC 7: DEDUPLICATE BUSINESS EVENTS
 -- Trùng (transaction_id, event_type):
 -- Giữ event_ts sớm nhất.
 -- Tie-breaker: ingested_at ASC, event_id ASC.
---
--- Đây là bước quan trọng để loại E012 của T007,
--- vì E011 có event_ts sớm hơn E012.
--- Mỗi transaction_id chỉ được giữ tối đa một event
--- cho mỗi event_type.
 -- =========================================================
 deduplicated_transactions AS (
     SELECT *
-    FROM account_valid_events
+    FROM deduplicated_event_ids
 
     QUALIFY ROW_NUMBER() OVER (
         PARTITION BY transaction_id, event_type
@@ -130,7 +143,7 @@ deduplicated_transactions AS (
 ),
 
 -- =========================================================
--- BƯỚC 7: EXTRACT VALID SETTLEMENTS
+-- BƯỚC 8: EXTRACT VALID SETTLEMENTS
 -- Trích xuất các giao dịch SETTLED sau khi đã deduplicate.
 -- =========================================================
 valid_settlements AS (
@@ -145,11 +158,10 @@ valid_settlements AS (
 ),
 
 -- =========================================================
--- BƯỚC 8: VALIDATE REVERSALS
--- REVERSED phải khớp transaction_id, account_id, amount_vnd
--- và phải xảy ra sau thời điểm SETTLED.
--- Các reversal không có settlement tương ứng hoặc không khớp
--- điều kiện sẽ không được đưa vào báo cáo.
+-- BƯỚC 9: VALIDATE REVERSALS
+-- REVERSED phải khớp transaction_id, account_id và amount_vnd.
+-- Timestamp của reversal phải KHÔNG SỚM HƠN settlement.
+-- Vì vậy, event_ts bằng settlement timestamp vẫn hợp lệ.
 -- =========================================================
 valid_reversals AS (
     SELECT
@@ -164,13 +176,13 @@ valid_reversals AS (
         ON r.transaction_id = s.transaction_id
        AND r.account_id = s.account_id
        AND r.amount_vnd = s.amount_vnd
-       AND r.event_ts > s.event_ts
+       AND r.event_ts >= s.event_ts
 
     WHERE r.event_type = 'REVERSED'
 ),
 
 -- =========================================================
--- BƯỚC 9: COMBINE VALID FINANCIAL EVENTS
+-- BƯỚC 10: COMBINE VALID FINANCIAL EVENTS
 -- Kết hợp SETTLED và REVERSED hợp lệ.
 -- Giữ nguyên business_date theo event_ts của từng event.
 -- Không chuyển reversal về ngày settlement.
@@ -198,24 +210,26 @@ valid_financial_events AS (
 ),
 
 -- =========================================================
--- BƯỚC 10: DAILY AGGREGATION
+-- BƯỚC 11: DAILY AGGREGATION
 -- Tổng hợp amount và đếm transaction_id khác nhau theo ngày.
--- SUM sử dụng toàn bộ event hợp lệ sau khi đã deduplicate.
 -- =========================================================
 daily_settlement AS (
     SELECT
         business_date,
 
+        -- Tổng tiền SETTLED trong ngày.
         SUM(
             CASE WHEN event_type = 'SETTLED'
                  THEN amount_vnd ELSE 0 END
         ) AS settled_amount_vnd,
 
+        -- Tổng tiền REVERSED trong ngày.
         SUM(
             CASE WHEN event_type = 'REVERSED'
                  THEN amount_vnd ELSE 0 END
         ) AS reversed_amount_vnd,
 
+        -- Net amount = SETTLED trừ REVERSED trong cùng ngày.
         SUM(
             CASE
                 WHEN event_type = 'SETTLED' THEN amount_vnd
@@ -224,10 +238,12 @@ daily_settlement AS (
             END
         ) AS net_amount_vnd,
 
+        -- Số lượng transaction_id SETTLED khác nhau trong ngày.
         COUNT(DISTINCT CASE
             WHEN event_type = 'SETTLED' THEN transaction_id
         END) AS settled_txn_count,
 
+        -- Số lượng transaction_id REVERSED khác nhau trong ngày.
         COUNT(DISTINCT CASE
             WHEN event_type = 'REVERSED' THEN transaction_id
         END) AS reversed_txn_count

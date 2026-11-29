@@ -51,10 +51,6 @@ def build_daily_report(events_path: str | Path, accounts_path: str | Path, outpu
     events = events[EVENT_COLUMNS].copy()
     accounts = accounts[ACCOUNT_COLUMNS].copy()
 
-    # Các trường định danh bắt buộc phải có để xác định event.
-    if events["event_id"].eq("").any() or events["transaction_id"].eq("").any() or events["event_type"].eq("").any():
-        raise ValueError("event_id, transaction_id and event_type cannot be empty.")
-
     # Khởi tạo danh sách các bản ghi bị reject.
     rejects = []
 
@@ -91,19 +87,21 @@ def build_daily_report(events_path: str | Path, accounts_path: str | Path, outpu
     # opened_date được parse nhưng chưa dùng làm điều kiện reject.
     valid_account_ids = set(accounts.loc[accounts["account_id"].ne(""), "account_id"])
 
-    # STEP 3: DEDUPLICATE BY EVENT_ID
-    # Giữ bản ghi có ingested_at sớm nhất.
-    # Nếu trùng thời điểm, sử dụng các cột còn lại làm tie-breaker để kết quả deterministic.
+    # STEP 3: FILTER REQUIRED IDENTIFIERS
+    # Đồng bộ với SQL: loại các bản ghi thiếu event_id, transaction_id hoặc event_type.
+    # Các bản ghi này không tham gia những bước validation và deduplication tiếp theo.
 
-    events = events.sort_values(
-        ["event_id", "_ingested_at", "_event_ts", "transaction_id", "account_id", "event_type", "amount_vnd"],
-        ascending=True, na_position="last", kind="mergesort",
+    complete_identifier_mask = (
+        events["event_id"].ne("")
+        & events["transaction_id"].ne("")
+        & events["event_type"].ne("")
     )
-    duplicate_event_mask = events.duplicated(subset=["event_id"], keep="first")
-    add_rejects(events.loc[duplicate_event_mask], "DUPLICATE_EVENT_ID")
-    events = events.loc[~duplicate_event_mask].copy()
+    events = events.loc[complete_identifier_mask].copy()
 
     # STEP 4: VALIDATE TIMESTAMPS
+    # Validation phải thực hiện trước khi deduplicate event_id.
+    # Một bản ghi lỗi timestamp không được phép thắng một bản ghi hợp lệ
+    # chỉ vì có ingested_at sớm hơn.
 
     invalid_timestamp_mask = events["_event_ts"].isna() | events["_ingested_at"].isna()
     add_rejects(events.loc[invalid_timestamp_mask], "INVALID_TIMESTAMP")
@@ -121,7 +119,20 @@ def build_daily_report(events_path: str | Path, accounts_path: str | Path, outpu
     add_rejects(events.loc[unknown_account_mask], "UNKNOWN_ACCOUNT")
     events = events.loc[~unknown_account_mask].copy()
 
-    # STEP 7: DEDUPLICATE BUSINESS EVENTS
+    # STEP 7: DEDUPLICATE BY EVENT_ID
+    # Chỉ deduplicate các bản ghi đã vượt qua toàn bộ validation.
+    # Giữ bản ghi có ingested_at sớm nhất.
+    # Tie-breaker dùng amount đã parse thành số nguyên để đồng bộ với SQL.
+
+    events = events.sort_values(
+        ["event_id", "_ingested_at", "_event_ts", "transaction_id", "account_id", "event_type", "_amount_vnd"],
+        ascending=True, na_position="last", kind="mergesort",
+    )
+    duplicate_event_mask = events.duplicated(subset=["event_id"], keep="first")
+    add_rejects(events.loc[duplicate_event_mask], "DUPLICATE_EVENT_ID")
+    events = events.loc[~duplicate_event_mask].copy()
+
+    # STEP 8: DEDUPLICATE BUSINESS EVENTS
     # Trùng (transaction_id, event_type): giữ event_ts sớm nhất.
     # Tie-breaker: ingested_at ASC, event_id ASC.
 
@@ -133,7 +144,7 @@ def build_daily_report(events_path: str | Path, accounts_path: str | Path, outpu
     add_rejects(events.loc[duplicate_business_mask], "DUPLICATE_BUSINESS_EVENT")
     events = events.loc[~duplicate_business_mask].copy()
 
-    # STEP 8: EXTRACT VALID SETTLEMENTS
+    # STEP 9: EXTRACT VALID SETTLEMENTS
 
     settlements = (
         events.loc[events["event_type"].eq("SETTLED"), ["transaction_id", "account_id", "_event_ts", "_amount_vnd"]]
@@ -145,9 +156,10 @@ def build_daily_report(events_path: str | Path, accounts_path: str | Path, outpu
         .copy()
     )
 
-    # STEP 9: VALIDATE REVERSALS
+    # STEP 10: VALIDATE REVERSALS
     # REVERSED phải có SETTLED tương ứng.
     # Kiểm tra transaction, account, amount và event time.
+    # Reversal hợp lệ nếu event_ts >= settlement event_ts.
 
     reversals = events.loc[events["event_type"].eq("REVERSED")].copy()
 
@@ -162,7 +174,10 @@ def build_daily_report(events_path: str | Path, accounts_path: str | Path, outpu
         reversals["account_id"].ne(reversals["_settlement_account"])
         | reversals["_amount_vnd"].ne(reversals["_settlement_amount"])
     ).fillna(False)
-    invalid_order_mask = reversals["_event_ts"].le(reversals["_settlement_ts"]).fillna(False)
+
+    # Chỉ reject nếu reversal xảy ra TRƯỚC settlement.
+    # Cho phép hai event có cùng event_ts.
+    invalid_order_mask = reversals["_event_ts"].lt(reversals["_settlement_ts"]).fillna(False)
 
     # Ưu tiên reason: ORPHAN -> MISMATCH -> INVALID ORDER.
     orphan_mask = ~has_settlement
@@ -176,7 +191,7 @@ def build_daily_report(events_path: str | Path, accounts_path: str | Path, outpu
 
     valid_reversals = reversals.loc[valid_reversal_mask, events.columns].copy()
 
-    # STEP 10: COMBINE VALID FINANCIAL EVENTS
+    # STEP 11: COMBINE VALID FINANCIAL EVENTS
     # AUTHORIZED / FAILED không đóng góp vào totals.
     # SETTLED và REVERSED giữ nguyên ngày event_ts.
 
@@ -187,7 +202,7 @@ def build_daily_report(events_path: str | Path, accounts_path: str | Path, outpu
     # Chuyển amount sang Python integer object để tránh tràn int64 khi cộng tổng nhiều giao dịch.
     financial_events["_amount_vnd"] = financial_events["_amount_vnd"].astype(object)
 
-    # STEP 11: DAILY AGGREGATION
+    # STEP 12: DAILY AGGREGATION
     # Group theo business_date và event_type.
     # Sum amount và đếm distinct transaction_id.
 
@@ -219,7 +234,7 @@ def build_daily_report(events_path: str | Path, accounts_path: str | Path, outpu
 
     daily_df = daily_df[DAILY_COLUMNS].sort_values("business_date").reset_index(drop=True)
 
-    # STEP 12: BUILD REJECTS REPORT
+    # STEP 13: BUILD REJECTS REPORT
 
     rejects_df = (
         pd.concat(rejects, ignore_index=True)
@@ -231,11 +246,10 @@ def build_daily_report(events_path: str | Path, accounts_path: str | Path, outpu
         .reset_index(drop=True)
     )
 
-    # STEP 13: EXPORT CSV FILES
+    # STEP 14: EXPORT CSV FILES
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     daily_df.to_csv(output_dir / "daily_net.csv", index=False, lineterminator="\n")
     rejects_df.to_csv(output_dir / "rejects.csv", index=False, lineterminator="\n")
-
