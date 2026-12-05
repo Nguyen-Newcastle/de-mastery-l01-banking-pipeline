@@ -250,18 +250,39 @@ daily_settlement AS (
 
     FROM valid_financial_events
     GROUP BY business_date
+),
+
+-- =========================================================
+-- BƯỚC 12: BỔ SUNG NGÀY TRỐNG
+-- Lấy khoảng ngày từ các settlement/reversal hợp lệ đã tổng hợp.
+-- =========================================================
+report_dates AS (
+    SELECT CAST(dates.report_day AS DATE) AS business_date
+    FROM (
+        SELECT
+            MIN(business_date) AS first_date,
+            MAX(business_date) AS last_date
+        FROM daily_settlement
+    ) AS bounds
+    CROSS JOIN LATERAL generate_series(
+        bounds.first_date,
+        bounds.last_date,
+        INTERVAL '1 day'
+    ) AS dates(report_day)
 )
 
 -- =========================================================
 -- KẾT QUẢ CUỐI CÙNG
--- Trả về báo cáo theo ngày, sắp xếp business_date tăng dần.
+-- Điền 0 cho ngày trống và sắp xếp business_date tăng dần.
 -- =========================================================
 SELECT
-    business_date,
-    settled_amount_vnd,
-    reversed_amount_vnd,
-    net_amount_vnd,
-    settled_txn_count,
-    reversed_txn_count
-FROM daily_settlement
-ORDER BY business_date;
+    d.business_date,
+    COALESCE(s.settled_amount_vnd, 0) AS settled_amount_vnd,
+    COALESCE(s.reversed_amount_vnd, 0) AS reversed_amount_vnd,
+    COALESCE(s.net_amount_vnd, 0) AS net_amount_vnd,
+    COALESCE(s.settled_txn_count, 0) AS settled_txn_count,
+    COALESCE(s.reversed_txn_count, 0) AS reversed_txn_count
+FROM report_dates d
+LEFT JOIN daily_settlement s
+    ON d.business_date = s.business_date
+ORDER BY d.business_date;

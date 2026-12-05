@@ -227,6 +227,20 @@ def build_daily_report(events_path: str | Path, accounts_path: str | Path, outpu
     daily_df[count_columns] = daily_df[count_columns].fillna(0).astype("int64")
     daily_df["net_amount_vnd"] = daily_df["settled_amount_vnd"] - daily_df["reversed_amount_vnd"]
 
+    # Bổ sung các ngày trống trong khoảng settlement/reversal hợp lệ.
+    if not daily_df.empty:
+        business_dates = pd.date_range(
+            start=daily_df["business_date"].min(),
+            end=daily_df["business_date"].max(),
+            freq="D",
+        ).strftime("%Y-%m-%d").rename("business_date")
+
+        daily_df = (
+            daily_df.set_index("business_date")
+            .reindex(business_dates, fill_value=0)
+            .reset_index()
+        )
+
     daily_df = daily_df[DAILY_COLUMNS].sort_values("business_date").reset_index(drop=True)
 
     # STEP 12: BUILD REJECTS REPORT
